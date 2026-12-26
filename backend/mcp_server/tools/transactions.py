@@ -5,6 +5,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.goal import GoalAllocation
 from app.models.group import GroupMember
 from app.services import transaction_service
 from app.services._query_filters import reporting_date_value
@@ -78,6 +79,7 @@ def _normalize_tx_type(tx_type: str | None) -> str | None:
             "category_ids": {"type": "array", "items": {"type": "string", "format": "uuid"}, "description": "Filter to specific categories"},
             "payee_id": {"type": "string", "format": "uuid", "description": "Filter to a single payee"},
             "group_id": {"type": "string", "format": "uuid", "description": "Filter to transactions split with this expense-sharing group (Splitwise-style). The id comes from `list_groups`. Use this — NOT a `search:'group_id:...'` hack — to ask 'show all transactions in group X'."},
+            "goal_id": {"type": "string", "format": "uuid", "description": "Filter to transactions assigned to a specific Pocket goal. The id comes from `list_goals`."},
             "from_date": {"type": "string", "format": "date", "description": "Inclusive lower bound (YYYY-MM-DD)"},
             "to_date": {"type": "string", "format": "date", "description": "Inclusive upper bound (YYYY-MM-DD)"},
             "search": {"type": "string", "description": "Substring match against description or payee"},
@@ -140,6 +142,7 @@ async def list_transactions(
     category_ids: list[str] | None = None,
     payee_id: str | None = None,
     group_id: str | None = None,
+    goal_id: str | None = None,
     from_date: str | None = None,
     to_date: str | None = None,
     search: str | None = None,
@@ -174,6 +177,7 @@ async def list_transactions(
     )
     exclude_ignored = parse_bool(exclude_ignored, field="exclude_ignored", default=False)
     ws_id = await resolve_workspace_id(session, ctx)
+    goal_uuid = parse_uuid(goal_id) if goal_id else None
     txs, total, _ = await transaction_service.get_transactions(
         session,
         ws_id,
@@ -199,9 +203,25 @@ async def list_transactions(
         sort_by=sort_by,
         sort_dir=sort_dir,
         accounting_mode=accounting_mode,
-        limit=int(limit),
-        page=int(page),
+        limit=500 if goal_uuid is not None else int(limit),
+        page=1 if goal_uuid is not None else int(page),
     )
+    if goal_uuid is not None:
+        allocated_tx_ids = set(
+            (
+                await session.scalars(
+                    select(GoalAllocation.transaction_id).where(
+                        GoalAllocation.workspace_id == ws_id,
+                        GoalAllocation.goal_id == goal_uuid,
+                        GoalAllocation.transaction_id.is_not(None),
+                    )
+                )
+            ).all()
+        )
+        filtered = [t for t in txs if t.id in allocated_tx_ids]
+        total = len(filtered)
+        start = (max(1, int(page)) - 1) * int(limit)
+        txs = filtered[start : start + int(limit)]
     # Resolve group + member metadata for any transaction with splits, in
     # one batched query — without this the agent has no way to tell that
     # a transaction is split among a group's members ("is this Jantar a
@@ -258,6 +278,21 @@ async def list_transactions(
             "members": items,
         }
 
+    def _goal_allocations_summary(t: Any) -> list[dict[str, Any]]:
+        if getattr(t, "workspace_id", None) != ws_id:
+            return []
+        allocs = getattr(t, "goal_allocations", None) or []
+        return [
+            {
+                "id": str(a.id),
+                "goal_id": str(a.goal_id),
+                "goal_name": a.goal_name,
+                "amount": num(a.amount),
+                "source": a.source,
+            }
+            for a in allocs
+        ]
+
     items = [
         {
             "id": str(t.id),
@@ -293,6 +328,13 @@ async def list_transactions(
             "notes": getattr(t, "notes", None),
             "splits": _splits_summary(t),
             "category_lines": _category_lines_summary(t),
+            "goal_allocations": _goal_allocations_summary(t),
+            "is_flagged": bool(getattr(t, "is_flagged", False)),
+            "flag_due_date": (
+                t.flag_due_date.isoformat() if t.flag_due_date is not None else None
+            ),
+            "flag_note": getattr(t, "flag_note", None),
+            "hide_from_dashboard": bool(getattr(t, "hide_from_dashboard", False)),
             "matched_amount": num(getattr(t, "matched_amount", None)),
         }
         for t in txs

@@ -422,36 +422,81 @@ async def list_asset_transactions(
 @tool(
     name="list_goals",
     description=(
-        "List the user's savings / financial goals with target, current "
-        "amount, deadline, and progress. Use for 'how are my goals "
-        "going?' / 'am I on track?'."
+        "List the user's savings goals, debt payoff goals, and account-backed "
+        "Pockets with target, current amount, deadline, progress, and Pocket "
+        "account reservation details (`account_balance`, `account_reserved`, "
+        "`account_available`, `is_underfunded`). Filter by `status`, "
+        "`tracking_type` (e.g. 'pocket'), or `account_id`."
     ),
     parameters={
         "type": "object",
         "properties": {
-            "status": {"type": "string", "description": "Filter by status (e.g. 'active', 'completed')"},
+            "status": {
+                "type": "string",
+                "description": "Filter by status (e.g. 'active', 'completed', 'paused', 'archived')",
+            },
+            "tracking_type": {
+                "type": "string",
+                "enum": ["manual", "account", "asset", "asset_group", "net_worth", "pocket"],
+                "description": "Optional: filter by tracking type (e.g. 'pocket')",
+            },
+            "account_id": {
+                "type": "string",
+                "format": "uuid",
+                "description": "Optional: filter to goals/pockets linked to one account",
+            },
         },
         "additionalProperties": False,
     },
     tags=["read", "goals"],
 )
 async def list_goals(
-    *, session: AsyncSession, ctx: CallContext, status: str | None = None
+    *,
+    session: AsyncSession,
+    ctx: CallContext,
+    status: str | None = None,
+    tracking_type: str | None = None,
+    account_id: str | None = None,
 ) -> dict[str, Any]:
     ws_id = await resolve_workspace_id(session, ctx)
     rows = await goal_service.get_goals(session, ws_id, ctx.user_id, status=status)
+    account_uuid = parse_uuid(account_id) if account_id else None
     items: list[dict[str, Any]] = []
     for r in rows:
         d = r.model_dump(mode="json") if hasattr(r, "model_dump") else dict(r.__dict__)
+        if tracking_type and d.get("tracking_type") != tracking_type:
+            continue
+        if account_uuid is not None and str(d.get("account_id") or "") != str(account_uuid):
+            continue
+        target_date = d.get("target_date") or d.get("deadline")
+        percentage = num(d.get("percentage") if d.get("percentage") is not None else d.get("progress_pct"))
         items.append({
             "id": str(d.get("id")) if d.get("id") else None,
             "name": d.get("name"),
+            "tracking_type": d.get("tracking_type"),
             "target_amount": num(d.get("target_amount")),
             "current_amount": num(d.get("current_amount")),
+            "initial_amount": num(d.get("initial_amount")),
+            "remaining_amount": num(d.get("remaining_amount")),
+            "is_debt_payoff": bool(d.get("is_debt_payoff", False)),
             "currency": d.get("currency"),
-            "deadline": d.get("deadline"),
+            "target_date": target_date,
+            "deadline": target_date,
             "status": d.get("status"),
-            "progress_pct": num(d.get("progress_pct")),
+            "percentage": percentage,
+            "progress_pct": percentage,
+            "monthly_contribution": num(d.get("monthly_contribution")),
+            "on_track": d.get("on_track"),
+            "account_id": str(d.get("account_id")) if d.get("account_id") else None,
+            "account_name": d.get("account_name"),
+            "asset_id": str(d.get("asset_id")) if d.get("asset_id") else None,
+            "asset_name": d.get("asset_name"),
+            "asset_group_id": str(d.get("asset_group_id")) if d.get("asset_group_id") else None,
+            "asset_group_name": d.get("asset_group_name"),
+            "account_balance": num(d.get("account_balance")),
+            "account_reserved": num(d.get("account_reserved_total")),
+            "account_available": num(d.get("account_available")),
+            "is_underfunded": bool(d.get("is_underfunded", False)),
             "category_id": str(d.get("category_id")) if d.get("category_id") else None,
         })
     return {"items": items, "total": len(items)}

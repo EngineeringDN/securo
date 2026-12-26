@@ -10,20 +10,29 @@ runtime never writes through MCP.
 
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.app_clock import app_today
 from app.models.account import Account
 from app.models.transaction import Transaction
-from app.services import asset_income_service, transaction_service
+from app.schemas.transaction import TransferCreate
+from app.services import account_service, asset_income_service, transaction_service
 from app.services.transfer_detection_service import unlink_transfer_pair
 from mcp_server.auth import CallContext
 from mcp_server.registry import tool
-from mcp_server.tools._helpers import num, parse_uuid, parse_uuid_list, resolve_workspace_id
-from mcp_server.tools.proposals import _APPLY_FIELD, _PROPOSAL_PREFACE, _can_apply
+from mcp_server.tools._helpers import num, parse_date, parse_uuid, parse_uuid_list, resolve_workspace_id
+from mcp_server.tools.proposals import (
+    _APPLY_FIELD,
+    _GOAL_ALLOCATIONS_FIELD,
+    _PROPOSAL_PREFACE,
+    _can_apply,
+    _check_goal_allocations,
+)
 
 
 def _tx_summary(tx: Transaction, account_name: str | None) -> dict[str, Any]:
@@ -326,5 +335,151 @@ async def propose_unlink_transfer(
             return {**preview, "error": "transfer pair not found in this workspace"}
         await session.commit()
         return {**preview, "applied": True, "unlinked_count": unlinked}
+
+    return preview
+
+
+@tool(
+    name="propose_create_transfer",
+    description=_PROPOSAL_PREFACE
+    + (
+        "Build a preview for creating a new paired transfer between two "
+        "accounts (a debit on `from_account_id` and a credit on "
+        "`to_account_id`). Supports cross-currency transfers via optional "
+        "`destination_amount` and Pocket allocations on both legs via "
+        "`from_goal_allocations` and `to_goal_allocations`."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "from_account_id": {"type": "string", "format": "uuid"},
+            "to_account_id": {"type": "string", "format": "uuid"},
+            "amount": {"type": "number", "exclusiveMinimum": 0},
+            "date": {"type": "string", "format": "date", "description": "Defaults to today"},
+            "description": {"type": "string", "minLength": 1, "maxLength": 500},
+            "notes": {"type": "string"},
+            "destination_amount": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "description": "Optional: exact amount credited to destination account for cross-currency transfers",
+            },
+            "from_goal_allocations": _GOAL_ALLOCATIONS_FIELD,
+            "to_goal_allocations": _GOAL_ALLOCATIONS_FIELD,
+            "apply": _APPLY_FIELD,
+        },
+        "required": ["from_account_id", "to_account_id", "amount", "description"],
+        "additionalProperties": False,
+    },
+    is_proposal=True,
+    tags=["propose", "transactions"],
+)
+async def propose_create_transfer(
+    *,
+    session: AsyncSession,
+    ctx: CallContext,
+    from_account_id: str,
+    to_account_id: str,
+    amount: float,
+    description: str,
+    date: str | None = None,
+    notes: str | None = None,
+    destination_amount: float | None = None,
+    from_goal_allocations: list[dict[str, Any]] | None = None,
+    to_goal_allocations: list[dict[str, Any]] | None = None,
+    apply: bool = False,
+) -> dict[str, Any]:
+    ws_id = await resolve_workspace_id(session, ctx)
+    from_id = parse_uuid(from_account_id)
+    to_id = parse_uuid(to_account_id)
+    if from_id is None or to_id is None:
+        return {"error": "from_account_id and to_account_id must be uuids"}
+    if from_id == to_id:
+        return {"error": "cannot transfer to the same account"}
+    from_acc = await session.scalar(
+        select(Account).where(Account.id == from_id, Account.workspace_id == ws_id)
+    )
+    to_acc = await session.scalar(
+        select(Account).where(Account.id == to_id, Account.workspace_id == ws_id)
+    )
+    if from_acc is None or to_acc is None:
+        return {"error": "one or both accounts not found"}
+
+    dec_amount = Decimal(str(amount))
+    if dec_amount <= 0:
+        return {"error": "amount must be greater than zero"}
+    dec_dest = Decimal(str(destination_amount)) if destination_amount is not None else None
+    if dec_dest is not None and dec_dest <= 0:
+        return {"error": "destination_amount must be greater than zero"}
+
+    target_date = parse_date(date) or app_today()
+    from_alloc_payload = []
+    from_alloc_preview = []
+    if from_goal_allocations:
+        checked = await _check_goal_allocations(
+            session, ws_id, from_acc.id, from_acc.currency, dec_amount, from_goal_allocations
+        )
+        if "error" in checked:
+            return checked
+        from_alloc_payload, from_alloc_preview = checked["payload"], checked["preview"]
+
+    to_alloc_payload = []
+    to_alloc_preview = []
+    if to_goal_allocations:
+        dest_bound = dec_dest if dec_dest is not None else dec_amount
+        checked = await _check_goal_allocations(
+            session, ws_id, to_acc.id, to_acc.currency, dest_bound, to_goal_allocations
+        )
+        if "error" in checked:
+            return checked
+        to_alloc_payload, to_alloc_preview = checked["payload"], checked["preview"]
+
+    proposed: dict[str, Any] = {
+        "from_account_id": str(from_acc.id),
+        "from_account_name": account_service.get_account_name(from_acc),
+        "from_currency": from_acc.currency,
+        "to_account_id": str(to_acc.id),
+        "to_account_name": account_service.get_account_name(to_acc),
+        "to_currency": to_acc.currency,
+        "amount": float(dec_amount),
+        "destination_amount": float(dec_dest) if dec_dest is not None else None,
+        "date": target_date.isoformat(),
+        "description": description.strip(),
+        "notes": notes.strip() if notes else None,
+        "from_goal_allocations": from_alloc_preview,
+        "to_goal_allocations": to_alloc_preview,
+    }
+    preview = {
+        "kind": "create_transfer",
+        "proposed": proposed,
+        "apply_endpoint": "POST /api/transactions/transfer",
+    }
+
+    if _can_apply(ctx, apply):
+        try:
+            debit_tx, credit_tx = await transaction_service.create_transfer(
+                session,
+                ws_id,
+                ctx.user_id,
+                TransferCreate(
+                    from_account_id=from_acc.id,
+                    to_account_id=to_acc.id,
+                    amount=dec_amount,
+                    destination_amount=dec_dest,
+                    date=target_date,
+                    description=description.strip(),
+                    notes=notes.strip() if notes else None,
+                    from_goal_allocations=from_alloc_payload,
+                    to_goal_allocations=to_alloc_payload,
+                ),
+            )
+        except ValueError as exc:
+            return {**preview, "applied": False, "error": str(exc)}
+        return {
+            **preview,
+            "applied": True,
+            "transfer_pair_id": str(debit_tx.transfer_pair_id),
+            "debit_id": str(debit_tx.id),
+            "credit_id": str(credit_tx.id),
+        }
 
     return preview

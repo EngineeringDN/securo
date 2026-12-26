@@ -7,14 +7,18 @@ standalone rows.
 """
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.app_clock import app_today
+from app.schemas.group_settlement import GroupSettlementCreate
 from app.services import balance_service, group_service, settlement_service
 from mcp_server.auth import CallContext
 from mcp_server.registry import tool
-from mcp_server.tools._helpers import num, parse_uuid, resolve_workspace_id
+from mcp_server.tools._helpers import num, parse_date, parse_uuid, resolve_workspace_id
+from mcp_server.tools.proposals import _APPLY_FIELD, _PROPOSAL_PREFACE, _can_apply
 
 
 @tool(
@@ -183,3 +187,163 @@ async def list_group_settlements(
         for s in rows
     ]
     return {"items": items, "total": len(items)}
+
+
+@tool(
+    name="propose_create_group_settlement",
+    description=_PROPOSAL_PREFACE
+    + (
+        "Build a preview for recording a settlement payment between two "
+        "members of an expense-sharing group. Optionally pass `account_id` "
+        "(payer's account to create a debit transaction) or "
+        "`receiver_account_id` (receiver's account for the mirror credit)."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "group_id": {"type": "string", "format": "uuid"},
+            "from_member_id": {"type": "string", "format": "uuid"},
+            "to_member_id": {"type": "string", "format": "uuid"},
+            "amount": {"type": "number", "exclusiveMinimum": 0},
+            "currency": {"type": "string", "minLength": 3, "maxLength": 3},
+            "date": {"type": "string", "format": "date", "description": "Defaults to today"},
+            "account_id": {"type": "string", "format": "uuid"},
+            "receiver_account_id": {"type": "string", "format": "uuid"},
+            "description": {"type": "string", "maxLength": 500},
+            "notes": {"type": "string", "maxLength": 1000},
+            "apply": _APPLY_FIELD,
+        },
+        "required": ["group_id", "from_member_id", "to_member_id", "amount", "currency"],
+        "additionalProperties": False,
+    },
+    is_proposal=True,
+    tags=["propose", "groups"],
+)
+async def propose_create_group_settlement(
+    *,
+    session: AsyncSession,
+    ctx: CallContext,
+    group_id: str,
+    from_member_id: str,
+    to_member_id: str,
+    amount: float,
+    currency: str,
+    date: str | None = None,
+    account_id: str | None = None,
+    receiver_account_id: str | None = None,
+    description: str | None = None,
+    notes: str | None = None,
+    apply: bool = False,
+) -> dict[str, Any]:
+    gid = parse_uuid(group_id)
+    from_mid = parse_uuid(from_member_id)
+    to_mid = parse_uuid(to_member_id)
+    if gid is None or from_mid is None or to_mid is None:
+        return {"error": "group_id, from_member_id, and to_member_id must be uuids"}
+    if from_mid == to_mid:
+        return {"error": "from_member_id and to_member_id must differ"}
+    ws_id = await resolve_workspace_id(session, ctx)
+    target_date = parse_date(date) or app_today()
+    try:
+        payload = GroupSettlementCreate(
+            from_member_id=from_mid,
+            to_member_id=to_mid,
+            amount=Decimal(str(amount)),
+            currency=currency.strip().upper(),
+            date=target_date,
+            account_id=parse_uuid(account_id) if account_id else None,
+            receiver_account_id=parse_uuid(receiver_account_id) if receiver_account_id else None,
+            description=description,
+            notes=notes,
+        )
+    except Exception as exc:
+        return {"error": f"invalid settlement: {exc}"}
+
+    preview = {
+        "kind": "create_group_settlement",
+        "group_id": str(gid),
+        "proposed": payload.model_dump(mode="json"),
+        "apply_endpoint": f"POST /api/groups/{gid}/settlements",
+    }
+
+    if _can_apply(ctx, apply):
+        try:
+            created = await settlement_service.create_settlement(
+                session, gid, ws_id, ctx.user_id, payload
+            )
+        except (ValueError, PermissionError) as exc:
+            return {**preview, "applied": False, "error": str(exc)}
+        if created is None:
+            return {**preview, "applied": False, "error": "group not found or not writable"}
+        return {**preview, "applied": True, "id": str(created.id)}
+
+    return preview
+
+
+@tool(
+    name="propose_delete_group_settlement",
+    description=_PROPOSAL_PREFACE
+    + (
+        "Build a preview for deleting a recorded settlement in an "
+        "expense-sharing group (and any transactions created by it)."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "group_id": {"type": "string", "format": "uuid"},
+            "settlement_id": {"type": "string", "format": "uuid"},
+            "apply": _APPLY_FIELD,
+        },
+        "required": ["group_id", "settlement_id"],
+        "additionalProperties": False,
+    },
+    is_proposal=True,
+    tags=["propose", "groups"],
+)
+async def propose_delete_group_settlement(
+    *,
+    session: AsyncSession,
+    ctx: CallContext,
+    group_id: str,
+    settlement_id: str,
+    apply: bool = False,
+) -> dict[str, Any]:
+    gid = parse_uuid(group_id)
+    sid = parse_uuid(settlement_id)
+    if gid is None or sid is None:
+        return {"error": "group_id and settlement_id must be uuids"}
+    ws_id = await resolve_workspace_id(session, ctx)
+    rows = await settlement_service.list_settlements(session, gid, ws_id, ctx.user_id)
+    if rows is None:
+        return {"error": "group not found or not visible"}
+    match = next((s for s in rows if s.id == sid), None)
+    if match is None:
+        return {"error": "settlement not found"}
+
+    preview = {
+        "kind": "delete_group_settlement",
+        "target": {
+            "id": str(match.id),
+            "group_id": str(gid),
+            "from_member_id": str(match.from_member_id),
+            "to_member_id": str(match.to_member_id),
+            "amount": num(match.amount),
+            "currency": match.currency,
+            "date": match.date.isoformat() if match.date else None,
+            "notes": getattr(match, "notes", None),
+        },
+        "apply_endpoint": f"DELETE /api/groups/{gid}/settlements/{sid}",
+    }
+
+    if _can_apply(ctx, apply):
+        try:
+            deleted = await settlement_service.delete_settlement(
+                session, gid, sid, ws_id, ctx.user_id
+            )
+        except (ValueError, PermissionError) as exc:
+            return {**preview, "applied": False, "error": str(exc)}
+        if not deleted:
+            return {**preview, "applied": False, "error": "settlement not found"}
+        return {**preview, "applied": True, "id": str(sid)}
+
+    return preview

@@ -12,6 +12,7 @@ from mcp_server.tools import (  # noqa: F401
     aggregate,
     proposals,
     asset_proposals,
+    asset_incomes,
     knowledge,
     lifecycle,
     groups,
@@ -19,4 +20,8 @@ from mcp_server.tools import (  # noqa: F401
     rules,
     transfers,
     routines,
+    pockets,
+    reimbursements,
+    connections,
+    reconciliation,
 )

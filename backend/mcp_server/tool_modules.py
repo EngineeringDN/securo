@@ -22,10 +22,13 @@ TOOL_MODULES: dict[str, ModuleId] = {
     "propose_create_recurring_transaction": ModuleId.RECURRING,
     "propose_update_recurring_transaction": ModuleId.RECURRING,
     "propose_cancel_recurring_transaction": ModuleId.RECURRING,
-    # Goals
+    # Goals & Pockets
     "list_goals": ModuleId.GOALS,
+    "list_pocket_activity": ModuleId.GOALS,
     "propose_create_goal": ModuleId.GOALS,
     "propose_update_goal": ModuleId.GOALS,
+    "propose_adjust_pocket": ModuleId.GOALS,
+    "propose_delete_goal": ModuleId.GOALS,
     # Payees
     "list_payees": ModuleId.PAYEES,
     "propose_create_payee": ModuleId.PAYEES,
@@ -42,8 +45,13 @@ TOOL_MODULES: dict[str, ModuleId] = {
     "list_groups": ModuleId.SPLIT_GROUPS,
     "get_group_balances": ModuleId.SPLIT_GROUPS,
     "list_group_settlements": ModuleId.SPLIT_GROUPS,
+    "propose_create_group_settlement": ModuleId.SPLIT_GROUPS,
+    "propose_delete_group_settlement": ModuleId.SPLIT_GROUPS,
     # Assets
     "list_assets": ModuleId.ASSETS,
     "list_asset_transactions": ModuleId.ASSETS,
     "get_portfolio_performance": ModuleId.ASSETS,
+    "list_asset_incomes": ModuleId.ASSETS,
+    "get_asset_income_summary": ModuleId.ASSETS,
+    "propose_link_asset_income": ModuleId.ASSETS,
 }

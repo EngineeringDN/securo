@@ -61,7 +61,7 @@ from app.schemas.budget import (
 )
 from app.schemas.category import CategoryCreate
 from app.schemas.category_group import CategoryGroupCreate
-from app.schemas.goal import GoalCreate, GoalUpdate
+from app.schemas.goal import GoalAllocationInput, GoalCreate, GoalUpdate
 from app.schemas.payee import PayeeCreate, PayeeUpdate, TaxIdInput
 from app.schemas.recurring_transaction import (
     RecurringTransactionCreate,
@@ -209,6 +209,90 @@ async def _check_category_lines(
             for cid, part, pct, _ in resolved
         ],
     }
+
+
+# Pocket allocations on a transaction or transfer leg.
+_GOAL_ALLOCATIONS_FIELD: dict[str, Any] = {
+    "type": "array",
+    "description": (
+        "Optional: assign part or all of this posted transaction to one or "
+        "more Pocket goals on the same account. Pass [] on an update to "
+        "clear existing Pocket assignments."
+    ),
+    "items": {
+        "type": "object",
+        "properties": {
+            "goal_id": {"type": "string", "format": "uuid"},
+            "amount": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "description": "Positive amount assigned to this Pocket",
+            },
+        },
+        "required": ["goal_id", "amount"],
+        "additionalProperties": False,
+    },
+}
+
+
+async def _check_goal_allocations(
+    session: AsyncSession,
+    ws_id: uuid.UUID,
+    account_id: uuid.UUID,
+    currency: str,
+    tx_amount: Decimal,
+    raw_allocations: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Validate pocket allocations for a preview before applying."""
+    if not raw_allocations:
+        return {"payload": [], "preview": []}
+    parsed: list[GoalAllocationInput] = []
+    seen: set[uuid.UUID] = set()
+    total = Decimal("0")
+    for item in raw_allocations:
+        gid = parse_uuid(item["goal_id"])
+        if gid is None:
+            return {"error": "invalid goal_id in goal_allocations"}
+        try:
+            entry = GoalAllocationInput(
+                goal_id=gid,
+                amount=Decimal(str(item["amount"])),
+            )
+        except Exception as exc:
+            return {"error": f"invalid goal_allocations: {exc}"}
+        if entry.goal_id in seen:
+            return {"error": "duplicate goal_id in goal_allocations"}
+        seen.add(entry.goal_id)
+        parsed.append(entry)
+        total += entry.amount
+    if total > tx_amount:
+        return {"error": "pocket allocations exceed the transaction amount"}
+
+    goals = {
+        g.id: g
+        for g in (
+            await session.scalars(
+                select(Goal).where(Goal.id.in_(seen), Goal.workspace_id == ws_id)
+            )
+        ).all()
+    }
+    if len(goals) != len(seen):
+        return {"error": "one or more pocket goals were not found"}
+    preview: list[dict[str, Any]] = []
+    for entry in parsed:
+        goal = goals[entry.goal_id]
+        if goal.tracking_type != "pocket":
+            return {"error": f"goal '{goal.name}' is not a pocket"}
+        if goal.account_id != account_id:
+            return {"error": f"pocket '{goal.name}' belongs to another account"}
+        if goal.currency.upper() != currency.upper():
+            return {"error": f"pocket '{goal.name}' uses currency {goal.currency}, not {currency}"}
+        preview.append({
+            "goal_id": str(goal.id),
+            "goal_name": goal.name,
+            "amount": float(entry.amount),
+        })
+    return {"payload": parsed, "preview": preview}
 
 
 def _can_apply(ctx: CallContext, apply: bool) -> bool:
@@ -882,6 +966,13 @@ def _budget_target(budget: Budget, category_name: str | None) -> dict[str, Any]:
                 "additionalProperties": False,
             },
             "category_lines": _CATEGORY_LINES_FIELD,
+            "goal_allocations": _GOAL_ALLOCATIONS_FIELD,
+            "status": {
+                "type": "string",
+                "enum": ["posted", "pending"],
+                "default": "posted",
+                "description": "posted = settled (default), pending = not yet settled",
+            },
             "apply": _APPLY_FIELD,
         },
         "required": ["description", "amount", "type", "account_id"],
@@ -905,6 +996,8 @@ async def propose_create_transaction(
     group_id: str | None = None,
     splits: dict[str, Any] | None = None,
     category_lines: dict[str, Any] | None = None,
+    goal_allocations: list[dict[str, Any]] | None = None,
+    status: Literal["posted", "pending"] | None = None,
     apply: bool = False,
 ) -> dict[str, Any]:
     if type not in ("debit", "credit"):
@@ -1037,11 +1130,26 @@ async def propose_create_transaction(
         lines_payload, lines_preview = checked["payload"], checked["preview"]
 
     target_date = parse_date(date) or _today()
+    resolved_currency = (currency or acc.currency or "USD").upper()
+    resolved_status: Literal["posted", "pending"] = status or "posted"
+    alloc_payload: list[GoalAllocationInput] | None = None
+    alloc_preview: list[dict[str, Any]] | None = None
+    if goal_allocations is not None:
+        if goal_allocations and resolved_status != "posted":
+            return {"error": "only posted transactions can be assigned to pockets"}
+        checked_alloc = await _check_goal_allocations(
+            session, ws_id, acc.id, resolved_currency, Decimal(str(amount)), goal_allocations
+        )
+        if "error" in checked_alloc:
+            return checked_alloc
+        alloc_payload, alloc_preview = checked_alloc["payload"], checked_alloc["preview"]
+
     proposed: dict[str, Any] = {
         "description": description.strip(),
         "amount": float(amount),
-        "currency": (currency or acc.currency or "USD").upper(),
+        "currency": resolved_currency,
         "type": type,
+        "status": resolved_status,
         "date": target_date.isoformat(),
         "account_id": str(acc.id),
         "account_name": acc.name,
@@ -1049,6 +1157,8 @@ async def propose_create_transaction(
         "category_name": cat.name if cat else None,
         "notes": (notes or None),
     }
+    if alloc_preview is not None:
+        proposed["goal_allocations"] = alloc_preview
     if lines_preview is not None and lines_payload is not None:
         proposed["category_lines"] = {
             "share_type": lines_payload.share_type,
@@ -1099,12 +1209,14 @@ async def propose_create_transaction(
                     amount=Decimal(str(amount)),
                     date=target_date,
                     type=type,
+                    status=resolved_status,
                     account_id=acc.id,
                     category_id=cat.id if cat else None,
                     currency=proposed["currency"],
                     notes=notes,
                     splits=splits_payload,
                     category_lines=lines_payload,
+                    goal_allocations=alloc_payload,
                 ),
             )
         except ValueError as exc:
@@ -1791,20 +1903,49 @@ async def propose_run_routine(
     name="propose_create_goal",
     description=_PROPOSAL_PREFACE
     + (
-        "Build a preview for creating a savings/financial goal (e.g. "
-        "'set a R$10k goal for travel')."
+        "Build a preview for creating a savings goal, debt payoff goal, or "
+        "account-backed Pocket. For a Pocket, pass `tracking_type='pocket'`, "
+        "`account_id` (a non-credit-card account), and optional "
+        "`initial_allocation` (money reserved from the account's available "
+        "balance); the currency is inherited from the linked account. "
+        "For a debt payoff goal, pass `target_amount <= 0` with a negative "
+        "`initial_amount` (or link a negative-balance account)."
     ),
     parameters={
         "type": "object",
         "properties": {
             "name": {"type": "string", "minLength": 1, "maxLength": 255},
-            "target_amount": {"type": "number", "exclusiveMinimum": 0},
-            "currency": {"type": "string", "description": "Defaults to user's primary currency"},
+            "target_amount": {"type": "number"},
+            "currency": {"type": "string", "description": "Defaults to account currency for pockets, or user's primary currency"},
             "deadline": {"type": "string", "format": "date"},
-            "initial_amount": {
+            "tracking_type": {
+                "type": "string",
+                "enum": ["manual", "account", "asset", "asset_group", "net_worth", "pocket"],
+                "default": "manual",
+            },
+            "account_id": {
+                "type": "string",
+                "format": "uuid",
+                "description": "Required when tracking_type is 'pocket' or 'account'",
+            },
+            "asset_id": {
+                "type": "string",
+                "format": "uuid",
+                "description": "Required when tracking_type is 'asset'",
+            },
+            "asset_group_id": {
+                "type": "string",
+                "format": "uuid",
+                "description": "Required when tracking_type is 'asset_group'",
+            },
+            "initial_allocation": {
                 "type": "number",
                 "minimum": 0,
-                "description": "How much you've already saved",
+                "description": "For pockets: initial amount to reserve from the linked account's available balance",
+            },
+            "initial_amount": {
+                "type": "number",
+                "description": "For manual goals: amount already saved. For debt payoff goals: starting negative balance.",
             },
             "icon": {"type": "string"},
             "color": {"type": "string", "pattern": "^#[0-9a-fA-F]{6}$"},
@@ -1824,47 +1965,106 @@ async def propose_create_goal(
     target_amount: float,
     currency: str | None = None,
     deadline: str | None = None,
+    tracking_type: str = "manual",
+    account_id: str | None = None,
+    asset_id: str | None = None,
+    asset_group_id: str | None = None,
+    initial_allocation: float | None = None,
     initial_amount: float | None = None,
     icon: str | None = None,
     color: str | None = None,
     apply: bool = False,
 ) -> dict[str, Any]:
-    try:
-        resolved_currency = parse_supported_currency("BRL" if currency is None else currency)
-    except ValueError as exc:
-        return {"error": str(exc)}
+    ws_id = await resolve_workspace_id(session, ctx)
+    acc_uuid = parse_uuid(account_id) if account_id else None
+    asset_uuid = parse_uuid(asset_id) if asset_id else None
+    wallet_uuid = parse_uuid(asset_group_id) if asset_group_id else None
+    linked_account: Account | None = None
+    if acc_uuid is not None:
+        linked_account = await session.scalar(
+            select(Account).where(Account.id == acc_uuid, Account.workspace_id == ws_id)
+        )
+        if linked_account is None:
+            return {"error": "linked account not found"}
+    if tracking_type == "pocket":
+        if linked_account is None:
+            return {"error": "a pocket requires a linked account_id"}
+        if linked_account.type == "credit_card":
+            return {"error": "pockets are not supported on credit card accounts"}
+        if target_amount <= 0:
+            return {"error": "target_amount must be greater than zero for pockets"}
+        resolved_currency = linked_account.currency
+    else:
+        if currency is None:
+            user = await session.get(User, ctx.user_id)
+            fallback_currency = user.primary_currency if user and user.primary_currency else "BRL"
+            try:
+                resolved_currency = parse_supported_currency(fallback_currency)
+            except ValueError:
+                resolved_currency = "BRL"
+        else:
+            try:
+                resolved_currency = parse_supported_currency(currency)
+            except ValueError as exc:
+                return {"error": str(exc)}
     resolved_deadline = parse_date(deadline) if deadline else None
     resolved_initial = float(initial_amount) if initial_amount is not None else 0.0
+    resolved_alloc = float(initial_allocation) if initial_allocation is not None else 0.0
+    if resolved_alloc < 0:
+        return {"error": "initial_allocation cannot be negative"}
+
+    proposed: dict[str, Any] = {
+        "name": name.strip(),
+        "tracking_type": tracking_type,
+        "target_amount": float(target_amount),
+        "currency": resolved_currency,
+        "deadline": resolved_deadline.isoformat() if resolved_deadline else None,
+        "initial_amount": resolved_initial,
+        "icon": icon or "target",
+        "color": color or "#3B82F6",
+    }
+    if linked_account is not None:
+        proposed["account_id"] = str(linked_account.id)
+        proposed["account_name"] = account_service.get_account_name(linked_account)
+    if tracking_type == "pocket":
+        proposed["initial_allocation"] = resolved_alloc
+    if asset_uuid is not None:
+        proposed["asset_id"] = str(asset_uuid)
+    if wallet_uuid is not None:
+        proposed["asset_group_id"] = str(wallet_uuid)
+
     preview = {
         "kind": "create_goal",
-        "proposed": {
-            "name": name.strip(),
-            "target_amount": float(target_amount),
-            "currency": resolved_currency,
-            "deadline": resolved_deadline.isoformat() if resolved_deadline else None,
-            "initial_amount": resolved_initial,
-            "icon": icon or "target",
-            "color": color or "#3B82F6",
-        },
+        "proposed": proposed,
         "apply_endpoint": "POST /api/goals",
     }
 
     if _can_apply(ctx, apply):
-        ws_id = await resolve_workspace_id(session, ctx)
-        created = await goal_service.create_goal(
-            session,
-            ws_id,
-            ctx.user_id,
-            GoalCreate(
-                name=name.strip(),
-                target_amount=Decimal(str(target_amount)),
-                current_amount=Decimal(str(resolved_initial)),
-                currency=resolved_currency,
-                target_date=resolved_deadline,
-                icon=icon or "target",
-                color=color or "#3B82F6",
-            ),
-        )
+        try:
+            create_kwargs: dict[str, Any] = {
+                "name": name.strip(),
+                "target_amount": Decimal(str(target_amount)),
+                "current_amount": Decimal(str(resolved_initial)) if tracking_type == "manual" else Decimal("0"),
+                "currency": resolved_currency,
+                "target_date": resolved_deadline,
+                "tracking_type": tracking_type,
+                "account_id": acc_uuid,
+                "asset_id": asset_uuid,
+                "asset_group_id": wallet_uuid,
+                "icon": icon or "target",
+                "color": color or "#3B82F6",
+                "initial_allocation": Decimal(str(resolved_alloc)) if tracking_type == "pocket" else Decimal("0"),
+            }
+            if initial_amount is not None and tracking_type != "pocket":
+                create_kwargs["initial_amount"] = Decimal(str(initial_amount))
+            created = await goal_service.create_goal(
+                session,
+                ws_id,
+                ctx.user_id,
+                GoalCreate(**create_kwargs),
+            )
+        except ValueError as exc:
+            return {**preview, "applied": False, "error": str(exc)}
         return {**preview, "applied": True, "id": str(created.id)}
 
     return preview
@@ -2767,6 +2967,20 @@ async def _derived_conversion(
             },
             "is_ignored": {"type": "boolean"},
             "exclude_from_pnl": {"type": "boolean"},
+            "is_flagged": {"type": "boolean"},
+            "flag_due_date": {
+                "type": "string",
+                "format": "date",
+                "description": "Optional reminder date on a flagged transaction; empty string clears it",
+            },
+            "flag_note": {
+                "type": "string",
+                "maxLength": 500,
+                "description": "Optional note on a flagged transaction; empty string clears it",
+            },
+            "is_paid": {"type": "boolean"},
+            "hide_from_dashboard": {"type": "boolean"},
+            "goal_allocations": _GOAL_ALLOCATIONS_FIELD,
             "status": {
                 "type": "string",
                 "enum": ["posted", "pending"],
@@ -2815,6 +3029,12 @@ async def propose_update_transaction(
     fx_rate_used: float | None = None,
     is_ignored: bool | None = None,
     exclude_from_pnl: bool | None = None,
+    is_flagged: bool | None = None,
+    flag_due_date: str | None = None,
+    flag_note: str | None = None,
+    is_paid: bool | None = None,
+    hide_from_dashboard: bool | None = None,
+    goal_allocations: list[dict[str, Any]] | None = None,
     status: str | None = None,
     apply_to_transfer_pair: bool = False,
     clear_fx: bool = False,
@@ -2965,10 +3185,38 @@ async def propose_update_transaction(
         changes["is_ignored"] = bool(is_ignored)
     if exclude_from_pnl is not None:
         changes["exclude_from_pnl"] = bool(exclude_from_pnl)
+    if is_flagged is not None:
+        changes["is_flagged"] = bool(is_flagged)
+    if flag_due_date is not None:
+        try:
+            changes["flag_due_date"] = parse_date(flag_due_date) if flag_due_date else None
+        except (TypeError, ValueError):
+            return {"error": "invalid flag_due_date"}
+    if flag_note is not None:
+        changes["flag_note"] = flag_note.strip() or None
+    if is_paid is not None:
+        changes["is_paid"] = bool(is_paid)
+    if hide_from_dashboard is not None:
+        changes["hide_from_dashboard"] = bool(hide_from_dashboard)
     if status is not None:
         if status not in ("posted", "pending"):
             return {"error": "status must be 'posted' or 'pending'"}
         changes["status"] = status
+    alloc_preview: list[dict[str, Any]] | None = None
+    if goal_allocations is not None:
+        effective_account_id = changes.get("account_id", tx.account_id)
+        effective_currency = changes.get("currency", tx.currency)
+        effective_amount = changes.get("amount", Decimal(str(tx.amount)))
+        effective_status = changes.get("status", tx.status)
+        if goal_allocations and effective_status != "posted":
+            return {"error": "only posted transactions can be assigned to pockets"}
+        checked_alloc = await _check_goal_allocations(
+            session, ws_id, effective_account_id, effective_currency, effective_amount, goal_allocations
+        )
+        if "error" in checked_alloc:
+            return checked_alloc
+        changes["goal_allocations"] = checked_alloc["payload"]
+        alloc_preview = checked_alloc["preview"]
     if apply_to_transfer_pair:
         changes["apply_to_transfer_pair"] = True
     if clear_fx:
@@ -2983,7 +3231,10 @@ async def propose_update_transaction(
     preview: dict[str, Any] = {
         "kind": "update_transaction",
         "target": target,
-        "changes": {key: _json_scalar(value) for key, value in changes.items()},
+        "changes": {
+            key: (alloc_preview if key == "goal_allocations" else _json_scalar(value))
+            for key, value in changes.items()
+        },
         **(
             {
                 "change_labels": {
@@ -3035,3 +3286,65 @@ async def propose_update_transaction(
         "applied": True,
         "transaction": await _transaction_snapshot(session, fresh or updated),
     }
+
+
+@tool(
+    name="propose_delete_transaction",
+    description=_PROPOSAL_PREFACE
+    + (
+        "Build a preview for deleting a transaction. For an installment "
+        "series, `apply_to` chooses 'this' (default), 'future', or 'all'. "
+        "Deleting a row assigned to a Pocket releases its assignment if "
+        "no Pocket spending depends on it, or refuses if a Pocket would go "
+        "negative."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "transaction_id": {"type": "string", "format": "uuid"},
+            "apply_to": {
+                "type": "string",
+                "enum": ["this", "future", "all"],
+                "default": "this",
+            },
+            "apply": _APPLY_FIELD,
+        },
+        "required": ["transaction_id"],
+        "additionalProperties": False,
+    },
+    is_proposal=True,
+    tags=["propose", "transactions"],
+)
+async def propose_delete_transaction(
+    *,
+    session: AsyncSession,
+    ctx: CallContext,
+    transaction_id: str,
+    apply_to: Literal["this", "future", "all"] = "this",
+    apply: bool = False,
+) -> dict[str, Any]:
+    ws_id = await resolve_workspace_id(session, ctx)
+    tx_id = parse_uuid(transaction_id)
+    if tx_id is None:
+        return {"error": "invalid transaction_id"}
+    tx = await transaction_service.get_transaction(session, tx_id, ws_id)
+    if tx is None:
+        return {"error": "transaction not found"}
+    target = await _transaction_snapshot(session, tx)
+    preview = {
+        "kind": "delete_transaction",
+        "target": target,
+        "apply_to": apply_to,
+        "apply_endpoint": f"DELETE /api/transactions/{tx.id}",
+    }
+    if _can_apply(ctx, apply):
+        try:
+            deleted = await transaction_service.delete_transaction(
+                session, tx.id, ws_id, apply_to=apply_to
+            )
+        except ValueError as exc:
+            return {**preview, "applied": False, "error": str(exc)}
+        if not deleted:
+            return {**preview, "applied": False, "error": "transaction not found"}
+        return {**preview, "applied": True, "id": str(tx.id)}
+    return preview

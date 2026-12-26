@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.app_clock import app_today
 from app.core.currency import parse_supported_currency
 from app.models.account import Account
+from app.models.goal import Goal, GoalAllocation
 from app.models.transaction import Transaction
 from app.schemas.account import AccountCreate, AccountUpdate
 from app.services import account_service
@@ -46,11 +47,28 @@ async def list_accounts(
 ) -> dict[str, Any]:
     ws_id = await resolve_workspace_id(session, ctx)
     rows = await account_service.get_accounts(session, ws_id, include_closed=include_closed)
+    reserved_rows = (
+        await session.execute(
+            select(Goal.account_id, func.coalesce(func.sum(GoalAllocation.amount), 0))
+            .join(GoalAllocation, GoalAllocation.goal_id == Goal.id)
+            .where(
+                Goal.workspace_id == ws_id,
+                Goal.tracking_type == "pocket",
+                Goal.account_id.is_not(None),
+            )
+            .group_by(Goal.account_id)
+        )
+    ).all()
+    reserved_by_account = {acc_id: Decimal(str(total)) for acc_id, total in reserved_rows}
     # rows is already a list of dicts (per service contract), but normalize keys.
     items: list[dict[str, Any]] = []
     for r in rows:
+        acc_id = r.get("id")
+        current_bal = Decimal(str(r.get("current_balance") or 0))
+        reserved = reserved_by_account.get(acc_id, Decimal("0"))
+        available = current_bal - reserved
         item = {
-            "id": str(r.get("id")) if r.get("id") else None,
+            "id": str(acc_id) if acc_id else None,
             "name": r.get("name"),
             "display_name": r.get("display_name"),
             "statement_close_day": r.get("statement_close_day"),
@@ -63,6 +81,9 @@ async def list_accounts(
             "balance": num(r.get("current_balance")),
             "current_balance": num(r.get("current_balance")),
             "balance_primary": num(r.get("balance_primary")),
+            "reserved_balance": num(reserved),
+            "available_balance": num(available),
+            "is_underfunded": bool(reserved > 0 and reserved > current_bal),
             "is_closed": bool(r.get("is_closed", False)),
             "institution": r.get("institution_name"),
         }
@@ -122,9 +143,27 @@ async def get_account_summary(
     )
     if summary is None:
         return {"error": "account not found"}
+    reserved = Decimal(
+        str(
+            await session.scalar(
+                select(func.coalesce(func.sum(GoalAllocation.amount), 0))
+                .join(Goal, Goal.id == GoalAllocation.goal_id)
+                .where(
+                    Goal.workspace_id == ws_id,
+                    Goal.tracking_type == "pocket",
+                    Goal.account_id == account_uuid,
+                )
+            )
+            or 0
+        )
+    )
+    current_bal = Decimal(str(summary.get("current_balance") or 0))
     result = {
         "account_id": str(summary["account_id"]),
         "current_balance": num(summary.get("current_balance")),
+        "reserved_balance": num(reserved),
+        "available_balance": num(current_bal - reserved),
+        "is_underfunded": bool(reserved > 0 and reserved > current_bal),
         "opening_balance": num(summary.get("opening_balance")),
         "monthly_income": num(summary.get("monthly_income")),
         "monthly_expenses": num(summary.get("monthly_expenses")),
@@ -526,4 +565,178 @@ async def propose_update_manual_account(
             return {**preview, "error": "account not found"}
         return {**preview, "applied": True, "id": str(updated.id)}
 
+    return preview
+
+
+@tool(
+    name="list_credit_card_bills",
+    description=(
+        "Read-only. List statement bills for a credit card account with "
+        "cycle dates, due date, total amount, and paid/settlement status."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "account_id": {"type": "string", "format": "uuid"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 48, "default": 12},
+        },
+        "required": ["account_id"],
+        "additionalProperties": False,
+    },
+    tags=["read", "accounts"],
+)
+async def list_credit_card_bills(
+    *,
+    session: AsyncSession,
+    ctx: CallContext,
+    account_id: str,
+    limit: int = 12,
+) -> dict[str, Any]:
+    acc_uuid = parse_uuid(account_id)
+    if acc_uuid is None:
+        return {"error": "invalid account_id"}
+    ws_id = await resolve_workspace_id(session, ctx)
+    bills = await account_service.get_credit_card_bills(
+        session, acc_uuid, ws_id, limit=max(1, min(int(limit), 48))
+    )
+    if bills is None:
+        return {"error": "credit card account not found"}
+    return {
+        "account_id": str(acc_uuid),
+        "items": [b.model_dump(mode="json") for b in bills],
+        "total": len(bills),
+    }
+
+
+@tool(
+    name="get_loan_schedule",
+    description=(
+        "Read-only. Return the amortization schedule and payoff summary "
+        "for a loan or mortgage account."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "account_id": {"type": "string", "format": "uuid"},
+        },
+        "required": ["account_id"],
+        "additionalProperties": False,
+    },
+    tags=["read", "accounts"],
+)
+async def get_loan_schedule(
+    *,
+    session: AsyncSession,
+    ctx: CallContext,
+    account_id: str,
+) -> dict[str, Any]:
+    acc_uuid = parse_uuid(account_id)
+    if acc_uuid is None:
+        return {"error": "invalid account_id"}
+    ws_id = await resolve_workspace_id(session, ctx)
+    try:
+        schedule = await account_service.get_loan_schedule(session, acc_uuid, ws_id)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    if schedule is None:
+        return {"error": "loan account not found"}
+    return schedule
+
+
+@tool(
+    name="propose_close_account",
+    description=_PROPOSAL_PREFACE
+    + (
+        "Build a preview for closing an account. Closed accounts are hidden "
+        "from active lists and default totals while preserving their history."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "account_id": {"type": "string", "format": "uuid"},
+            "apply": _APPLY_FIELD,
+        },
+        "required": ["account_id"],
+        "additionalProperties": False,
+    },
+    is_proposal=True,
+    tags=["propose", "accounts"],
+)
+async def propose_close_account(
+    *,
+    session: AsyncSession,
+    ctx: CallContext,
+    account_id: str,
+    apply: bool = False,
+) -> dict[str, Any]:
+    acc_uuid = parse_uuid(account_id)
+    if acc_uuid is None:
+        return {"error": "invalid account_id"}
+    ws_id = await resolve_workspace_id(session, ctx)
+    account = await account_service.get_account(session, acc_uuid, ws_id)
+    if account is None:
+        return {"error": "account not found"}
+    if account.is_closed:
+        return {"error": "account is already closed"}
+    preview = {
+        "kind": "close_account",
+        "target": await _account_snapshot(session, account),
+        "apply_endpoint": f"POST /api/accounts/{account.id}/close",
+    }
+    if _can_apply(ctx, apply):
+        try:
+            closed = await account_service.close_account(session, account.id, ws_id)
+        except ValueError as exc:
+            return {**preview, "applied": False, "error": str(exc)}
+        if closed is None:
+            return {**preview, "applied": False, "error": "account not found"}
+        return {**preview, "applied": True, "id": str(closed.id), "is_closed": True}
+    return preview
+
+
+@tool(
+    name="propose_reopen_account",
+    description=_PROPOSAL_PREFACE
+    + "Build a preview for reopening a previously closed account.",
+    parameters={
+        "type": "object",
+        "properties": {
+            "account_id": {"type": "string", "format": "uuid"},
+            "apply": _APPLY_FIELD,
+        },
+        "required": ["account_id"],
+        "additionalProperties": False,
+    },
+    is_proposal=True,
+    tags=["propose", "accounts"],
+)
+async def propose_reopen_account(
+    *,
+    session: AsyncSession,
+    ctx: CallContext,
+    account_id: str,
+    apply: bool = False,
+) -> dict[str, Any]:
+    acc_uuid = parse_uuid(account_id)
+    if acc_uuid is None:
+        return {"error": "invalid account_id"}
+    ws_id = await resolve_workspace_id(session, ctx)
+    account = await account_service.get_account(session, acc_uuid, ws_id)
+    if account is None:
+        return {"error": "account not found"}
+    if not account.is_closed:
+        return {"error": "account is already open"}
+    preview = {
+        "kind": "reopen_account",
+        "target": await _account_snapshot(session, account),
+        "apply_endpoint": f"POST /api/accounts/{account.id}/reopen",
+    }
+    if _can_apply(ctx, apply):
+        try:
+            reopened = await account_service.reopen_account(session, account.id, ws_id)
+        except ValueError as exc:
+            return {**preview, "applied": False, "error": str(exc)}
+        if reopened is None:
+            return {**preview, "applied": False, "error": "account not found"}
+        return {**preview, "applied": True, "id": str(reopened.id), "is_closed": False}
     return preview
