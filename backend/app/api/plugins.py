@@ -279,13 +279,18 @@ async def sync_connection(
     ctx: WorkspaceContext = Depends(current_writable_workspace),
     session: AsyncSession = Depends(get_async_session),
 ):
-    """Sync now, and wait for it (the plugin's timeout bounds the wait). 409 for one that only runs routines."""
+    """Sync now, and wait for it (the plugin's timeout bounds the wait).
+
+    409 while the connection is busy, and for one that only runs routines.
+    """
     connection = await _connection_guarded(connections.get_connection(session, ctx.workspace.id, connection_id))
     integration = await connections.integration_of(session, connection)
     if integration is not None and not integration.syncs:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This connection doesn't sync; it runs its routines")
     try:
         synced = await connections.sync(session, connection)
+    except connections.ConnectionBusy as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
     except quota_service.SyncPausedError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=exc.detail())
     except connection_service.WorkspaceSuspendedError as exc:
@@ -317,7 +322,7 @@ async def delete_connection(
     ctx: WorkspaceContext = Depends(current_writable_workspace),
     session: AsyncSession = Depends(get_async_session),
 ):
-    """Remove the connection, its secrets and its access token."""
+    """Remove the connection, its secrets and its access token. Accounts it synced stay as manual ones."""
     connection = await _connection_guarded(connections.get_connection(session, ctx.workspace.id, connection_id))
     await connections.delete(session, connection)
 
@@ -347,14 +352,16 @@ async def _start(session: AsyncSession, connection, *, new_values: bool = False)
     only runs routines has no sync to prove the new values, so it runs them all
     once, right away, instead of waiting for each routine's next window (up to
     a week). A connection that syncs is proved by that sync, and its routines
-    keep their own schedules.
+    keep their own schedules: they are not queued beside it, because a sync and
+    a routine share one lock and the one that lost it would do nothing. The
+    next beat tick runs the sync and then the routines that are due, in order.
     """
     integration = await connections.integration_of(session, connection)
     syncs = integration is None or integration.syncs
     if syncs:
         _queue_sync(connection.id)
-    if integration is not None and integration.routines:
-        _queue_routines(connection.id, force=new_values and not syncs)
+    elif integration is not None and integration.routines:
+        _queue_routines(connection.id, force=new_values)
 
 
 def _image(data: bytes, content_type: str) -> Response:
